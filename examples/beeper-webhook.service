@@ -1,0 +1,9 @@
+[Unit]
+Description=beeper-webhook (read-only Beeper to signed webhook watcher)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/beeper-webhook watch --once
+StandardOutput=journal
+StandardError=journal
