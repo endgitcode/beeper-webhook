@@ -87,6 +87,16 @@ See [examples/beeper-webhook.service](examples/beeper-webhook.service) and [exam
 - Secret files (`beeper.token`, `webhook.url`, `webhook.secret`) are rejected if readable by group/others (`chmod 600` enforced).
 - Secrets and webhook URLs are never printed to stdout or stderr.
 - State files (`~/.local/state/beeper-webhook/state.json`) are written atomically with mode `0600`.
+- With `--signal-only`, the state file never holds message text, senders, or chat titles: queued messages are kept only as their network and the time they were queued. Content queued before signal-only was switched on is dropped on the next poll.
+
+## Retries & Duplicate Handling (for receivers)
+
+Delivery is **at-least-once**. A notification can arrive more than once, so receivers should deduplicate:
+
+- **Deduplicate on the delivery ID** (`x-openbot-delivery-id`, or `x-webhook-delivery-id` for the generic format). When a send fails (HTTP error, timeout, connection refused) or the watcher stops mid-send, the next poll resends the **same notification with the same delivery ID and the same body**. Remember processed IDs for at least as long as the watcher may keep retrying (a day is a safe default) and acknowledge a repeated ID with `2xx` without acting on it again.
+- **Do not deduplicate on the signature or timestamp.** Every attempt carries a fresh timestamp (`x-openbot-timestamp` / `x-webhook-timestamp`) and therefore a different signature, so freshness checks keep working.
+- **New messages never join a pending notification.** Messages that arrive while a notification is being retried wait and are sent later as a separate notification with a new delivery ID.
+- A `2xx` response marks a notification as delivered. If the receiver processes a request but the response is lost, the same notification is sent again, which the delivery-ID check absorbs.
 
 ## Development & Tests
 

@@ -1,18 +1,22 @@
 """Offline unit and integration tests for beeper-webhook using fake data and local mock servers."""
 from __future__ import annotations
 
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import tempfile
+import socket
 import threading
 import unittest
+from unittest import mock
 
 from beeper_webhook.beeper import BeeperReadOnlyClient, Message
 from beeper_webhook.cli import main as cli_main
 from beeper_webhook.config import Config, read_private_file, save_config
 from beeper_webhook.filter import should_notify
+from beeper_webhook import watcher
 from beeper_webhook.watcher import build_payload, poll_once
 from beeper_webhook.webhook import sign_openbot_body
 
@@ -57,6 +61,212 @@ class MockWebhookServer:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
+
+
+def _free_url() -> str:
+    """A local URL where nothing listens (connection refused)."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    return f"http://127.0.0.1:{port}/v1/webhooks/fake"
+
+
+def _msg(mid: str, text: str, *, network: str = "Discord", chat: str = "c1") -> Message:
+    return Message(mid, chat, network, "Project room", "Alice", False, "2026-01-01T00:00:00Z", text)
+
+
+class RetryTestBase(unittest.TestCase):
+    """A temporary config and state folder; the webhook URL can be pointed anywhere."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cdir = Path(tmp.name) / "cfg"
+        cdir.mkdir(mode=0o700)
+        self.sdir = Path(tmp.name) / "state"
+        self.url_file = cdir / "webhook.url"
+        sec_file = cdir / "webhook.secret"
+        sec_file.write_text("retry-secret\n", encoding="utf-8")
+        os.chmod(sec_file, 0o600)
+        self.point_to(_free_url())
+        self.cfg = Config(
+            webhook_url_file=str(self.url_file),
+            webhook_secret_file=str(sec_file),
+            webhook_format="openbot",
+            default_mode="all",
+            batch_wait_seconds=0,
+            cooldown_seconds=30,
+        )
+
+    def point_to(self, url: str) -> None:
+        self.url_file.write_text(url + "\n", encoding="utf-8")
+        os.chmod(self.url_file, 0o600)
+
+    def server(self, status: int = 202) -> MockWebhookServer:
+        srv = MockWebhookServer(status_code=status)
+        self.addCleanup(srv.close)
+        self.point_to(srv.url)
+        return srv
+
+    def poll(self, messages: list[Message], now: float, cfg: Config | None = None) -> str:
+        return poll_once(cfg or self.cfg, client=FakeBeeperClient(messages), state_dir=self.sdir, now=now)
+
+    def state(self) -> dict:
+        return json.loads((self.sdir / "state.json").read_text(encoding="utf-8"))
+
+    def state_text(self) -> str:
+        return (self.sdir / "state.json").read_text(encoding="utf-8")
+
+
+class TestResend(RetryTestBase):
+    def test_http_failure_resends_the_same_notification_and_new_messages_wait(self) -> None:
+        self.poll([], 1000.0)  # seed
+        srv = self.server(status=500)
+        first = _msg("m1", "first message")
+        with self.assertRaises(RuntimeError) as cm:
+            self.poll([first], 1010.0)
+        self.assertIn("HTTP 500", str(cm.exception))
+        self.assertIn("attempt 1; will resend", str(cm.exception))
+        did = srv.received[0]["headers"]["x-openbot-delivery-id"]
+        self.assertIn(did, str(cm.exception))
+        self.assertEqual(self.state()["outbox"]["delivery_id"], did)
+
+        # a new message arrives while the first notification is still failing
+        second = _msg("m2", "second message")
+        with self.assertRaises(RuntimeError):
+            self.poll([first, second], 1020.0)
+        srv.status_code = 202
+        result = self.poll([first, second], 1030.0)
+        self.assertEqual(result, f"resent 1 messages: HTTP 202 (delivery_id={did})")
+
+        ids = [r["headers"]["x-openbot-delivery-id"] for r in srv.received]
+        self.assertEqual(ids, [did, did, did])
+        bodies = [r["json"] for r in srv.received]
+        self.assertEqual(bodies[0], bodies[1])
+        self.assertEqual(bodies[0], bodies[2])  # the new message never joins it
+        self.assertEqual(bodies[2]["data"]["count"], 1)
+        self.assertNotIn("second message", json.dumps(bodies, ensure_ascii=False))
+        for r in srv.received:  # each attempt is signed with its own timestamp
+            h = r["headers"]
+            self.assertEqual(h["x-openbot-signature"],
+                             sign_openbot_body("retry-secret", h["x-openbot-timestamp"], did, r["body"]))
+
+        # the new message is a notification of its own, after the cooldown
+        self.assertEqual(self.poll([first, second], 1040.0), "cooldown (1 queued)")
+        result = self.poll([first, second], 1061.0)
+        self.assertTrue(result.startswith("sent 1 messages: HTTP 202"), result)
+        later = srv.received[-1]
+        self.assertNotEqual(later["headers"]["x-openbot-delivery-id"], did)
+        self.assertIn("second message", json.dumps(later["json"], ensure_ascii=False))
+        self.assertNotIn("first message", json.dumps(later["json"], ensure_ascii=False))
+        self.assertEqual(self.poll([first, second], 1100.0), "idle")
+        self.assertEqual(len(srv.received), 4)
+
+    def test_connection_failure_keeps_the_notification(self) -> None:
+        self.poll([], 1000.0)
+        msg = _msg("m1", "hello")
+        with self.assertRaises(RuntimeError) as cm:  # nothing listens at the URL
+            self.poll([msg], 1010.0)
+        self.assertIn("URLError", str(cm.exception))
+        self.assertNotIn("127.0.0.1", str(cm.exception))  # the URL is never shown
+        did = self.state()["outbox"]["delivery_id"]
+        self.assertEqual(self.state()["outbox"]["attempts"], 1)
+        srv = self.server()
+        self.assertEqual(self.poll([msg], 1020.0), f"resent 1 messages: HTTP 202 (delivery_id={did})")
+        self.assertEqual(srv.received[0]["headers"]["x-openbot-delivery-id"], did)
+        self.assertIsNone(self.state()["outbox"])
+
+    def test_a_restart_during_sending_resends_the_same_notification(self) -> None:
+        self.poll([], 1000.0)
+        msg = _msg("m1", "hello")
+        # the process dies while the request is on its way
+        with mock.patch.object(watcher, "send_webhook", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.poll([msg], 1010.0)
+        did = self.state()["outbox"]["delivery_id"]
+        self.assertEqual(self.state()["pending"], [])
+        # a new process (state read back from disk) sends it with the same ID
+        srv = self.server()
+        self.assertEqual(self.poll([msg], 1015.0), f"resent 1 messages: HTTP 202 (delivery_id={did})")
+        self.assertEqual(srv.received[0]["headers"]["x-openbot-delivery-id"], did)
+        self.assertEqual(self.poll([msg], 1100.0), "idle")
+        self.assertEqual(len(srv.received), 1)
+
+    def test_dry_run_tells_of_the_resend_and_changes_nothing(self) -> None:
+        self.poll([], 1000.0)
+        with self.assertRaises(RuntimeError):
+            self.poll([_msg("m1", "hello")], 1010.0)
+        before = self.state_text()
+        did = self.state()["outbox"]["delivery_id"]
+        result = poll_once(self.cfg, client=FakeBeeperClient([_msg("m1", "hello"), _msg("m2", "x")]),
+                           state_dir=self.sdir, dry_run=True, now=1020.0)
+        self.assertEqual(result, f"dry-run would resend 1 messages (delivery_id={did}, 1 queued)")
+        self.assertEqual(self.state_text(), before)
+
+    def test_normal_mode_resends_the_same_excerpts(self) -> None:
+        self.poll([], 1000.0)
+        srv = self.server(status=503)
+        msg = _msg("m1", "deploy finished")
+        with self.assertRaises(RuntimeError):
+            self.poll([msg], 1010.0)
+        self.assertIn("deploy finished", self.state_text())  # normal mode keeps excerpts to resend
+        srv.status_code = 200
+        self.poll([msg], 1020.0)
+        chats = [r["json"]["data"]["chats"] for r in srv.received]
+        self.assertEqual(chats[0], chats[1])
+        self.assertEqual(chats[0][0]["messages"][0]["excerpt"], "deploy finished")
+
+
+class TestSignalOnlyState(RetryTestBase):
+    SECRETS = ("secret body text", "Alice", "Project room")
+
+    def assert_no_content(self, text: str) -> None:
+        for word in self.SECRETS:
+            self.assertNotIn(word, text)
+
+    def test_no_text_while_waiting_failing_or_sending(self) -> None:
+        cfg = replace(self.cfg, signal_only=True, batch_wait_seconds=10)
+        self.poll([], 1000.0, cfg)
+        msg = _msg("m1", "secret body text")
+        self.assertIn("batching", self.poll([msg], 1001.0, cfg))
+        self.assert_no_content(self.state_text())
+        self.assertEqual(self.state()["pending"], [{"network": "Discord", "queued_at": 1001.0}])
+
+        srv = self.server(status=500)
+        with self.assertRaises(RuntimeError):
+            self.poll([msg], 1020.0, cfg)
+        self.assert_no_content(self.state_text())
+        srv.status_code = 202
+        self.assertTrue(self.poll([msg], 1030.0, cfg).startswith("resent 1 messages"))
+        self.assert_no_content(self.state_text())
+        for r in srv.received:
+            self.assert_no_content(r["body"].decode("utf-8"))
+            self.assertEqual(r["json"]["data"],
+                             {"source": "beeper", "changed": True, "networks": ["Discord"], "count": 1})
+
+    def test_text_queued_before_signal_only_is_dropped(self) -> None:
+        # queued and failed in normal mode: both the pending entry and the outbox hold text
+        self.poll([], 1000.0)
+        srv = self.server(status=500)
+        with self.assertRaises(RuntimeError):
+            self.poll([_msg("m1", "secret body text")], 1010.0)
+        state = self.state()
+        state["pending"].append({"id": "m2", "chat_id": "c1", "network": "LINE",
+                                 "chat_title": "Project room", "sender": "Alice", "is_sender": False,
+                                 "timestamp": "2026-01-01T00:00:00Z", "text": "secret body text",
+                                 "queued_at": 1011.0})
+        (self.sdir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.assertIn("secret body text", self.state_text())
+        did = state["outbox"]["delivery_id"]
+
+        signal = replace(self.cfg, signal_only=True)
+        srv.status_code = 202
+        self.assertEqual(self.poll([], 1020.0, signal), f"resent 1 messages: HTTP 202 (delivery_id={did})")
+        self.assert_no_content(self.state_text())
+        self.assertEqual(self.state()["pending"], [{"network": "LINE", "queued_at": 1011.0}])
+        last = srv.received[-1]
+        self.assert_no_content(last["body"].decode("utf-8"))
+        self.assertEqual(last["json"]["data"]["changed"], True)
 
 
 class TestBeeperWebhook(unittest.TestCase):
